@@ -1,0 +1,3 @@
+Stack: Next.js (App Router), Tailwind CSS, Supabase (Postgres + Realtime), deploy Vercel Free.
+Định danh & Phân quyền: Không đăng nhập; dùng playerId (UUID lưu localStorage). Phòng có 3 trạng thái: WAITING (tối đa 5 người vào), PLAYING (khóa danh sách, người lạ vào tự động thành Khán giả - Spectator chỉ xem), FINISHED.
+Cấu trúc State (GameState): Mảng board (40 ô), mảng players (tối đa 5 người: id, name, money, position, color, inJail, isBankrupt), currentTurnIndex, status, logs.
