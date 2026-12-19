@@ -757,6 +757,195 @@ export function getActiveWinner(
   return active.length === 1 ? active[0] : null;
 }
 
+export const MAX_PLAYERS = 5;
+export const MIN_PLAYERS_TO_START = 2;
+
+const ROOM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+export function generateRoomCode(length = 6): string {
+  let out = "";
+  for (let i = 0; i < length; i++) {
+    out += ROOM_CODE_CHARS[Math.floor(Math.random() * ROOM_CODE_CHARS.length)];
+  }
+  return out;
+}
+
+export function normalizeRoomCode(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9-]/g, "");
+}
+
+export function createEmptyBoard(): BoardTile[] {
+  return MOCK_BOARD.map((tile) => ({
+    ...tile,
+    ownerId: undefined,
+    houses: tile.type === "PROPERTY" ? 0 : undefined,
+  }));
+}
+
+export interface RoomPlayerProfile {
+  id: string;
+  name: string;
+  color: string;
+  colorName: string;
+  avatar: PlayerAvatarId;
+}
+
+/** Creates a brand-new WAITING room containing only the host player (1/5). */
+export function createWaitingRoomState(
+  roomCode: string,
+  host: RoomPlayerProfile,
+): GameState {
+  return {
+    roomCode: normalizeRoomCode(roomCode),
+    hostId: host.id,
+    board: createEmptyBoard(),
+    players: [
+      {
+        ...host,
+        money: STARTING_MONEY,
+        position: 0,
+        inJail: false,
+        jailTurns: 0,
+        isBankrupt: false,
+      },
+    ],
+    currentTurnIndex: 0,
+    status: "WAITING",
+    dice: [1, 1],
+    logs: [
+      {
+        id: `create-${Date.now()}`,
+        time: "Vừa xong",
+        actorName: host.name,
+        actorColor: host.color,
+        message: `đã tạo phòng #${normalizeRoomCode(roomCode)}.`,
+        tone: "normal",
+      },
+    ],
+  };
+}
+
+export type JoinRoomResult =
+  | { ok: true; state: GameState }
+  | { ok: false; reason: "NOT_WAITING" | "FULL" | "COLOR_TAKEN" | "INVALID_NAME" };
+
+/** Adds a new player or updates an existing player's name/color in a WAITING room. */
+export function joinOrUpdateWaitingRoom(
+  state: GameState,
+  profile: RoomPlayerProfile,
+): JoinRoomResult {
+  const cleanName = profile.name.trim().slice(0, 20);
+  if (cleanName.length < 2) {
+    return { ok: false, reason: "INVALID_NAME" };
+  }
+  if (state.status !== "WAITING") {
+    return { ok: false, reason: "NOT_WAITING" };
+  }
+
+  const colorTakenByOther = state.players.some(
+    (p) => p.id !== profile.id && p.color === profile.color,
+  );
+  if (colorTakenByOther) {
+    return { ok: false, reason: "COLOR_TAKEN" };
+  }
+
+  const existingIdx = state.players.findIndex((p) => p.id === profile.id);
+  if (existingIdx !== -1) {
+    return {
+      ok: true,
+      state: {
+        ...state,
+        players: state.players.map((p, i) =>
+          i === existingIdx
+            ? {
+                ...p,
+                name: cleanName,
+                color: profile.color,
+                colorName: profile.colorName,
+                avatar: profile.avatar,
+              }
+            : p,
+        ),
+      },
+    };
+  }
+
+  if (state.players.length >= MAX_PLAYERS) {
+    return { ok: false, reason: "FULL" };
+  }
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      players: [
+        ...state.players,
+        {
+          id: profile.id,
+          name: cleanName,
+          color: profile.color,
+          colorName: profile.colorName,
+          avatar: profile.avatar,
+          money: STARTING_MONEY,
+          position: 0,
+          inJail: false,
+          jailTurns: 0,
+          isBankrupt: false,
+        },
+      ],
+      logs: [
+        {
+          id: `join-${Date.now()}`,
+          time: "Vừa xong",
+          actorName: cleanName,
+          actorColor: profile.color,
+          message: "đã vào phòng chờ.",
+          tone: "normal",
+        },
+        ...state.logs.slice(0, 19),
+      ],
+    },
+  };
+}
+
+/** Removes a player from a WAITING room and promotes a new host if the host left. */
+export function leaveWaitingRoom(
+  state: GameState,
+  playerId: string,
+): GameState {
+  if (state.status !== "WAITING") return state;
+  const remaining = state.players.filter((p) => p.id !== playerId);
+  const nextHostId =
+    state.hostId === playerId ? (remaining[0]?.id ?? state.hostId) : state.hostId;
+  return {
+    ...state,
+    hostId: nextHostId,
+    players: remaining,
+  };
+}
+
+/** Transitions a WAITING room to PLAYING (host only, requires 2..5 players). */
+export function startWaitingRoom(
+  state: GameState,
+  requesterId: string,
+):
+  | { ok: true; state: GameState }
+  | { ok: false; reason: "NOT_HOST" | "NOT_WAITING" | "NOT_ENOUGH_PLAYERS" } {
+  if (state.status !== "WAITING") {
+    return { ok: false, reason: "NOT_WAITING" };
+  }
+  if (state.hostId !== requesterId) {
+    return { ok: false, reason: "NOT_HOST" };
+  }
+  if (state.players.length < MIN_PLAYERS_TO_START) {
+    return { ok: false, reason: "NOT_ENOUGH_PLAYERS" };
+  }
+  return {
+    ok: true,
+    state: createFreshGameState(state),
+  };
+}
+
 /** Resets all players to GO with starting cash and clears all board ownership. */
 export function createFreshGameState(
   prev: Pick<GameState, "roomCode" | "hostId" | "players">,
@@ -765,11 +954,7 @@ export function createFreshGameState(
   return {
     roomCode: prev.roomCode,
     hostId: prev.hostId,
-    board: MOCK_BOARD.map((tile) => ({
-      ...tile,
-      ownerId: undefined,
-      houses: tile.type === "PROPERTY" ? 0 : undefined,
-    })),
+    board: createEmptyBoard(),
     players: prev.players.map((p) => ({
       ...p,
       money: STARTING_MONEY,

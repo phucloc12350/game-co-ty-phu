@@ -59,6 +59,7 @@ interface GameBoardProps {
   isRolling: boolean;
   isMoving: boolean;
   isSpectator: boolean;
+  canControlTurn: boolean;
   awaitingAction: boolean;
   bonusTurnPending: boolean;
   turnTimeLeft: number;
@@ -330,6 +331,7 @@ export function GameBoard({
   isRolling,
   isMoving,
   isSpectator,
+  canControlTurn,
   awaitingAction,
   bonusTurnPending,
   turnTimeLeft,
@@ -662,6 +664,15 @@ export function GameBoard({
                 >
                   <EyeIcon className="h-4 w-4" />
                   <span>Khán giả chỉ xem</span>
+                </button>
+              ) : !canControlTurn ? (
+                <button
+                  type="button"
+                  disabled
+                  className="clay-btn inline-flex min-h-9 cursor-not-allowed items-center justify-center gap-1.5 border-slate-300 bg-white/85 px-4 py-1.5 text-xs text-ink-muted shadow-none @[460px]:min-h-11 @[460px]:px-5 @[460px]:text-sm"
+                >
+                  <DiceIcon className="h-4 w-4" />
+                  <span>Đang chờ lượt của {activePlayer.name}...</span>
                 </button>
               ) : awaitingAction && !isBusy ? (
                 <>

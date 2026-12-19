@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   calculatePlayerSellPrice,
@@ -44,10 +45,15 @@ import {
   UsersIcon,
   XIcon,
 } from "./Icons";
-import { LobbyView, type LobbyJoinPayload } from "./LobbyView";
 import { PlayerSeatCard, SpectatorBanner } from "./PlayerSidebar";
 
-type ScreenMode = "lobby" | "game";
+export interface MonopolyAppProps {
+  mode?: "demo" | "online";
+  externalState?: GameState;
+  localPlayerId?: string;
+  onSyncState?: (nextState: GameState) => Promise<void> | void;
+  onLeaveToHome?: () => void;
+}
 
 function getTileAction(
   board: BoardTile[],
@@ -93,13 +99,19 @@ function nowTimeLabel(): string {
   return `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
 }
 
-export function MonopolyApp() {
-  const [screen, setScreen] = useState<ScreenMode>("game");
+export function MonopolyApp({
+  mode = "demo",
+  externalState,
+  localPlayerId: propLocalPlayerId,
+  onSyncState,
+  onLeaveToHome,
+}: MonopolyAppProps = {}) {
+  const isOnline = mode === "online";
   const [navOpen, setNavOpen] = useState(false);
-  const [isSpectator, setIsSpectator] = useState(false);
-  // Static mock assumes local user is the room creator (p-1, Chủ phòng)
-  const localPlayerId = INITIAL_GAME_STATE.hostId;
-  const [gameState, setGameState] = useState<GameState>(INITIAL_GAME_STATE);
+  const [demoSpectator, setDemoSpectator] = useState(false);
+  const [gameState, setGameState] = useState<GameState>(
+    externalState ?? INITIAL_GAME_STATE,
+  );
   const [isRolling, setIsRolling] = useState(false);
   const [isMoving, setIsMoving] = useState(false);
   const [awaitingAction, setAwaitingAction] = useState(false);
@@ -117,7 +129,7 @@ export function MonopolyApp() {
   const [revealedCard, setRevealedCard] = useState<CardModalData | null>(null);
   const [trailTileIds, setTrailTileIds] = useState<number[]>([]);
   const [landedTileId, setLandedTileId] = useState<number | null>(
-    INITIAL_GAME_STATE.players[0].position,
+    (externalState ?? INITIAL_GAME_STATE).players[0]?.position ?? 0,
   );
   const [lastRentPaid, setLastRentPaid] = useState<number | undefined>(undefined);
   const [turnNotice, setTurnNotice] = useState<TurnNotice | null>(null);
@@ -128,6 +140,11 @@ export function MonopolyApp() {
   const timersRef = useRef<number[]>([]);
   const shuffleTimerRef = useRef<number | null>(null);
   const timedOutEpochRef = useRef<number>(-1);
+  const gameStateRef = useRef<GameState>(gameState);
+
+  useEffect(() => {
+    gameStateRef.current = gameState;
+  }, [gameState]);
 
   function clearMoveTimers() {
     timersRef.current.forEach((id) => window.clearTimeout(id));
@@ -152,6 +169,46 @@ export function MonopolyApp() {
     }, 760);
   }, []);
 
+  // Sync authoritative Realtime updates from Supabase in online mode
+  useEffect(() => {
+    if (!isOnline || !externalState || isRolling || isMoving) return;
+    const prevState = gameStateRef.current;
+    const turnChanged =
+      prevState.currentTurnIndex !== externalState.currentTurnIndex;
+    const resetDetected =
+      externalState.logs[0]?.id !== prevState.logs[0]?.id &&
+      externalState.logs[0]?.id?.startsWith("reset-");
+
+    const id = window.setTimeout(() => {
+      gameStateRef.current = externalState;
+      setGameState(externalState);
+      if (turnChanged || resetDetected) {
+        setTurnTimeLeft(TURN_DURATION_SECONDS);
+        setTurnEpoch((e) => e + 1);
+      }
+      if (resetDetected) {
+        setAwaitingAction(false);
+        setBonusTurnPending(false);
+        setArrivalAction(null);
+        setActiveModal(null);
+        setLandedTileId(0);
+        triggerShuffleDecks();
+      }
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, [isOnline, externalState, isRolling, isMoving, triggerShuffleDecks]);
+
+  function commitGameState(updater: (prev: GameState) => GameState) {
+    const prev = gameStateRef.current;
+    const next = updater(prev);
+    if (next === prev) return;
+    gameStateRef.current = next;
+    setGameState(next);
+    if (isOnline && onSyncState) {
+      void onSyncState(next);
+    }
+  }
+
   useEffect(() => {
     return () => {
       clearMoveTimers();
@@ -173,18 +230,25 @@ export function MonopolyApp() {
 
   // Shuffle decks automatically on initial entry into the game screen
   useEffect(() => {
-    if (screen !== "game") return;
     const id = window.setTimeout(() => {
       triggerShuffleDecks();
       setTurnTimeLeft(TURN_DURATION_SECONDS);
       setTurnEpoch((e) => e + 1);
     }, 0);
     return () => window.clearTimeout(id);
-  }, [screen, triggerShuffleDecks]);
+  }, [triggerShuffleDecks]);
 
-  const isHost = localPlayerId === gameState.hostId;
+  const localPlayerId = isOnline
+    ? (propLocalPlayerId ?? "")
+    : gameState.hostId;
+  const isMember =
+    !isOnline || gameState.players.some((p) => p.id === localPlayerId);
+  const isSpectator = isOnline ? !isMember : demoSpectator;
+  const isHost = localPlayerId !== "" && localPlayerId === gameState.hostId;
   const activePlayer =
     gameState.players[gameState.currentTurnIndex] ?? gameState.players[0];
+  const canControlTurn =
+    !isSpectator && (!isOnline || activePlayer.id === localPlayerId);
   const nextTurnIndex = getNextTurnIndex(
     gameState.players,
     gameState.currentTurnIndex,
@@ -224,7 +288,7 @@ export function MonopolyApp() {
       return;
     }
 
-    setGameState((prev) => ({
+    commitGameState((prev) => ({
       ...prev,
       currentTurnIndex: getNextTurnIndex(prev.players, prev.currentTurnIndex),
     }));
@@ -247,7 +311,7 @@ export function MonopolyApp() {
       text: "Chủ phòng đã bắt đầu lại ván chơi mới & xào lại bài!",
       tone: "emerald",
     });
-    setGameState((prev) => createFreshGameState(prev));
+    commitGameState((prev) => createFreshGameState(prev));
     triggerShuffleDecks();
     resetTurnTimer();
   }
@@ -307,7 +371,7 @@ export function MonopolyApp() {
   function handleRollDice(options?: { autoTimeout?: boolean }) {
     const autoTimeout = Boolean(options?.autoTimeout);
     if (
-      isSpectator ||
+      !canControlTurn ||
       isRolling ||
       isMoving ||
       awaitingAction ||
@@ -339,7 +403,7 @@ export function MonopolyApp() {
       const jailResult = resolveFailedJailRoll(mover.jailTurns ?? 0);
       schedule(() => {
         const time = nowTimeLabel();
-        setGameState((prev) => {
+        commitGameState((prev) => {
           const current = prev.players[turnIdx];
           return {
             ...prev,
@@ -412,7 +476,7 @@ export function MonopolyApp() {
 
       // Case A: Landed on GO_TO_JAIL (tile 30) -> move straight to Jail (tile 10), no bonus turn
       if (landedTile.type === "GO_TO_JAIL") {
-        setGameState((prev) => {
+        commitGameState((prev) => {
           const current = prev.players[turnIdx];
           const updatedPlayers = prev.players.map((p, i) =>
             i === turnIdx
@@ -480,7 +544,7 @@ export function MonopolyApp() {
 
         // No assets left to sell -> negative balance -> immediate defeat (Bankrupt)
         if (sellableAssets.length === 0) {
-          setGameState((prev) => {
+          commitGameState((prev) => {
             const current = prev.players[turnIdx];
             const updatedPlayers = prev.players.map((p, i) => {
               if (i === turnIdx) {
@@ -533,7 +597,7 @@ export function MonopolyApp() {
         }
 
         // Has assets to sell -> pause turn and open Debt / Sell Asset modal with fresh 20s
-        setGameState((prev) => {
+        commitGameState((prev) => {
           const current = prev.players[turnIdx];
           return {
             ...prev,
@@ -661,7 +725,7 @@ export function MonopolyApp() {
         }
       }
 
-      setGameState((prev) => {
+      commitGameState((prev) => {
         const current = prev.players[turnIdx];
         const updatedPlayers = prev.players.map((p, i) => {
           if (i === turnIdx) {
@@ -797,13 +861,19 @@ export function MonopolyApp() {
 
   function handleConfirmBuy(tile: BoardTile) {
     const price = tile.price ?? 0;
-    if (activePlayer.position !== tile.id || activePlayer.money < price) return;
+    if (
+      !canControlTurn ||
+      activePlayer.position !== tile.id ||
+      activePlayer.money < price
+    ) {
+      return;
+    }
     const previewBoard = gameState.board.map((t) =>
       t.id === tile.id ? { ...t, ownerId: activePlayer.id, houses: 0 } : t,
     );
     const completedSet = hasFullColorSet(previewBoard, previewBoard[tile.id]);
 
-    setGameState((prev) => {
+    commitGameState((prev) => {
       const current = prev.players[prev.currentTurnIndex];
       if (current.position !== tile.id || current.money < price) return prev;
       const updatedBoard = prev.board.map((t) =>
@@ -848,6 +918,7 @@ export function MonopolyApp() {
     price: number,
   ) {
     if (
+      !canControlTurn ||
       activePlayer.position !== tile.id ||
       tile.type !== "PROPERTY" ||
       (tile.houses ?? 0) >= 5 ||
@@ -860,7 +931,7 @@ export function MonopolyApp() {
     );
     const completedSet = hasFullColorSet(previewBoard, previewBoard[tile.id]);
 
-    setGameState((prev) => {
+    commitGameState((prev) => {
       const current = prev.players[prev.currentTurnIndex];
       if (current.position !== tile.id || current.money < price) return prev;
       const updatedBoard = prev.board.map((t) =>
@@ -910,6 +981,7 @@ export function MonopolyApp() {
     const cost = tile.houseCost ?? 150;
     const nextLevel = Math.min((tile.houses ?? 0) + 1, 5);
     if (
+      !canControlTurn ||
       activePlayer.position !== tile.id ||
       tile.ownerId !== activePlayer.id ||
       activePlayer.money < cost
@@ -917,7 +989,7 @@ export function MonopolyApp() {
       return;
     }
 
-    setGameState((prev) => {
+    commitGameState((prev) => {
       const current = prev.players[prev.currentTurnIndex];
       if (current.position !== tile.id || current.money < cost) return prev;
       return {
@@ -949,7 +1021,8 @@ export function MonopolyApp() {
   }
 
   function handleSellToSystem(asset: BoardTile) {
-    setGameState((prev) => {
+    if (!canControlTurn) return;
+    commitGameState((prev) => {
       const current = prev.players[prev.currentTurnIndex];
       // Verify against latest board state so rapid double-clicks cannot credit twice
       const latestAsset = prev.board[asset.id];
@@ -985,7 +1058,8 @@ export function MonopolyApp() {
   }
 
   function handleSellToPlayer(asset: BoardTile, buyer: Player) {
-    setGameState((prev) => {
+    if (!canControlTurn) return;
+    commitGameState((prev) => {
       const current = prev.players[prev.currentTurnIndex];
       const latestAsset = prev.board[asset.id];
       const latestBuyer = prev.players.find((p) => p.id === buyer.id);
@@ -1024,9 +1098,9 @@ export function MonopolyApp() {
     tile: BoardTile,
     amount: number,
   ) {
-    if (activePlayer.money < amount) return;
+    if (!canControlTurn || activePlayer.money < amount) return;
     const creditorLabel = creditor ? creditor.name : "Ngân hàng";
-    setGameState((prev) => {
+    commitGameState((prev) => {
       const current = prev.players[prev.currentTurnIndex];
       if (current.money < amount) return prev;
       return {
@@ -1060,7 +1134,8 @@ export function MonopolyApp() {
   }
 
   function handleDeclareBankrupt(creditor: Player | null, tile: BoardTile) {
-    setGameState((prev) => {
+    if (!canControlTurn) return;
+    commitGameState((prev) => {
       const current = prev.players[prev.currentTurnIndex];
       const remainingCash = Math.max(0, current.money);
       const updatedPlayers = prev.players.map((p, i) => {
@@ -1146,7 +1221,7 @@ export function MonopolyApp() {
     }
 
     if (delta !== 0) {
-      setGameState((prev) => {
+      commitGameState((prev) => {
         const current = prev.players[prev.currentTurnIndex];
         return {
           ...prev,
@@ -1187,15 +1262,14 @@ export function MonopolyApp() {
     }
   }
 
-  // 20-second turn countdown ticker (paused while rolling, moving, shuffling, or in spectator/finished state)
+  // 20-second turn countdown ticker (paused while rolling, moving, shuffling, or in finished state)
   useEffect(() => {
     if (
-      screen !== "game" ||
       gameState.status !== "PLAYING" ||
-      isSpectator ||
       isRolling ||
       isMoving ||
-      isShufflingDecks
+      isShufflingDecks ||
+      (!isOnline && isSpectator)
     ) {
       return;
     }
@@ -1204,8 +1278,8 @@ export function MonopolyApp() {
     }, 1000);
     return () => window.clearInterval(interval);
   }, [
-    screen,
     gameState.status,
+    isOnline,
     isSpectator,
     isRolling,
     isMoving,
@@ -1217,6 +1291,7 @@ export function MonopolyApp() {
   const timeoutActionRef = useRef<() => void>(() => {});
   useEffect(() => {
     timeoutActionRef.current = () => {
+      if (!canControlTurn) return;
       if (activeModal?.type === "debt") {
         handleDeclareBankrupt(activeModal.creditor, activeModal.tile);
         return;
@@ -1226,7 +1301,7 @@ export function MonopolyApp() {
         setFlippedDeck(null);
         const time = nowTimeLabel();
         const keepingBonus = bonusTurnPending;
-        setGameState((prev) => {
+        commitGameState((prev) => {
           const current = prev.players[prev.currentTurnIndex];
           return {
             ...prev,
@@ -1264,9 +1339,8 @@ export function MonopolyApp() {
   useEffect(() => {
     if (
       turnTimeLeft !== 0 ||
-      screen !== "game" ||
       gameState.status !== "PLAYING" ||
-      isSpectator ||
+      !canControlTurn ||
       isRolling ||
       isMoving ||
       isShufflingDecks ||
@@ -1279,9 +1353,8 @@ export function MonopolyApp() {
   }, [
     turnTimeLeft,
     turnEpoch,
-    screen,
     gameState.status,
-    isSpectator,
+    canControlTurn,
     isRolling,
     isMoving,
     isShufflingDecks,
@@ -1316,7 +1389,9 @@ export function MonopolyApp() {
                   Cờ Tỷ Phú
                 </p>
                 <p className="text-[11px] font-bold text-ink-muted">
-                  Phòng #{gameState.roomCode}
+                  {isOnline
+                    ? `Phòng #${gameState.roomCode} • Online`
+                    : `Phòng #${gameState.roomCode} • Demo`}
                 </p>
               </div>
             </div>
@@ -1330,55 +1405,45 @@ export function MonopolyApp() {
             </button>
           </div>
 
-          {/* Screen Switcher */}
-          <nav aria-label="Chuyển màn hình" className="space-y-1.5">
+          {/* Navigation */}
+          <nav aria-label="Điều hướng" className="space-y-1.5">
             <p className="px-1 text-[11px] font-extrabold tracking-wide text-ink-muted uppercase">
-              Màn hình
+              Điều hướng
             </p>
-            <button
-              type="button"
-              onClick={() => {
-                setScreen("lobby");
-                setNavOpen(false);
-              }}
-              aria-pressed={screen === "lobby"}
-              className={`flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-xl border-2 px-3 text-sm font-extrabold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
-                screen === "lobby"
-                  ? "border-emerald-700 bg-brand text-white"
-                  : "border-border bg-surface-soft text-ink hover:bg-slate-100"
-              }`}
-            >
-              <UsersIcon className="h-4 w-4" />
-              Sảnh chờ
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setScreen("game");
-                setNavOpen(false);
-              }}
-              aria-pressed={screen === "game"}
-              className={`flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-xl border-2 px-3 text-sm font-extrabold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
-                screen === "game"
-                  ? "border-emerald-700 bg-brand text-white"
-                  : "border-border bg-surface-soft text-ink hover:bg-slate-100"
-              }`}
-            >
-              <DiceIcon className="h-4 w-4" />
-              Bàn cờ 11×11
-            </button>
-          </nav>
-
-          {/* Game Controls */}
-          {screen === "game" && (
-            <div className="space-y-1.5 border-t-2 border-border/70 pt-3">
-              <p className="px-1 text-[11px] font-extrabold tracking-wide text-ink-muted uppercase">
-                Điều khiển phòng
-              </p>
-
+            {onLeaveToHome ? (
               <button
                 type="button"
-                onClick={() => setIsSpectator((prev) => !prev)}
+                onClick={() => {
+                  setNavOpen(false);
+                  onLeaveToHome();
+                }}
+                className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-xl border-2 border-border bg-surface-soft px-3 text-sm font-extrabold text-ink transition-colors hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+              >
+                <UsersIcon className="h-4 w-4" />
+                Về Sảnh tạo / vào phòng
+              </button>
+            ) : (
+              <Link
+                href="/"
+                onClick={() => setNavOpen(false)}
+                className="flex min-h-11 w-full items-center gap-2.5 rounded-xl border-2 border-border bg-surface-soft px-3 text-sm font-extrabold text-ink transition-colors hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+              >
+                <UsersIcon className="h-4 w-4" />
+                Về Sảnh tạo / vào phòng
+              </Link>
+            )}
+          </nav>
+
+          {/* Room Controls */}
+          <div className="space-y-1.5 border-t-2 border-border/70 pt-3">
+            <p className="px-1 text-[11px] font-extrabold tracking-wide text-ink-muted uppercase">
+              Điều khiển phòng
+            </p>
+
+            {!isOnline && (
+              <button
+                type="button"
+                onClick={() => setDemoSpectator((prev) => !prev)}
                 aria-pressed={isSpectator}
                 className={`flex min-h-11 w-full cursor-pointer items-center justify-between rounded-xl border-2 px-3 text-sm font-extrabold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-600 ${
                   isSpectator
@@ -1392,70 +1457,74 @@ export function MonopolyApp() {
                 </span>
                 <span className="text-xs">{isSpectator ? "BẬT" : "TẮT"}</span>
               </button>
+            )}
 
-              {isHost && !isSpectator && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (confirmReset) {
-                      handleResetGame();
-                      setNavOpen(false);
-                    } else {
-                      handleResetButtonClick();
-                    }
-                  }}
-                  className={`flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-xl border-2 px-3 text-sm font-extrabold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
-                    confirmReset
-                      ? "border-rose-600 bg-rose-600 text-white"
-                      : "border-rose-200 bg-rose-50 text-rose-800 hover:bg-rose-100"
-                  }`}
-                >
-                  <ResetIcon className="h-4 w-4" />
-                  {confirmReset
-                    ? "Bấm lần nữa để Reset ván"
-                    : "Reset ván (Chủ phòng)"}
-                </button>
-              )}
-
+            {isHost && !isSpectator && (
               <button
                 type="button"
-                disabled={isRolling || isMoving || activeModal?.type === "debt"}
                 onClick={() => {
-                  finishOrRotateTurn(true);
-                  setNavOpen(false);
+                  if (confirmReset) {
+                    handleResetGame();
+                    setNavOpen(false);
+                  } else {
+                    handleResetButtonClick();
+                  }
                 }}
-                className="flex min-h-10 w-full cursor-pointer items-center justify-between rounded-xl border border-border bg-white px-3 text-xs font-extrabold text-ink hover:bg-slate-100 disabled:opacity-50"
+                className={`flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-xl border-2 px-3 text-sm font-extrabold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
+                  confirmReset
+                    ? "border-rose-600 bg-rose-600 text-white"
+                    : "border-rose-200 bg-rose-50 text-rose-800 hover:bg-rose-100"
+                }`}
               >
-                <span>Đổi lượt nhanh</span>
-                <ArrowRightIcon className="h-3.5 w-3.5" />
+                <ResetIcon className="h-4 w-4" />
+                {confirmReset
+                  ? "Bấm lần nữa để Reset ván"
+                  : "Reset ván (Chủ phòng)"}
               </button>
+            )}
 
-              <div className="grid grid-cols-2 gap-1.5 pt-1">
+            {!isOnline && (
+              <>
                 <button
                   type="button"
+                  disabled={isRolling || isMoving || activeModal?.type === "debt"}
                   onClick={() => {
-                    setActiveModal({ type: "buy", tile: defaultBuyTile });
+                    finishOrRotateTurn(true);
                     setNavOpen(false);
                   }}
-                  className="inline-flex min-h-9 cursor-pointer items-center justify-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50 px-2 text-xs font-extrabold text-emerald-900 hover:bg-emerald-100"
+                  className="flex min-h-10 w-full cursor-pointer items-center justify-between rounded-xl border border-border bg-white px-3 text-xs font-extrabold text-ink hover:bg-slate-100 disabled:opacity-50"
                 >
-                  <CoinsIcon className="h-3.5 w-3.5" />
-                  Mua đất
+                  <span>Đổi lượt nhanh</span>
+                  <ArrowRightIcon className="h-3.5 w-3.5" />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveModal({ type: "build", tile: defaultBuildTile });
-                    setNavOpen(false);
-                  }}
-                  className="inline-flex min-h-9 cursor-pointer items-center justify-center gap-1 rounded-xl border border-amber-200 bg-amber-50 px-2 text-xs font-extrabold text-amber-950 hover:bg-amber-100"
-                >
-                  <HomeIcon className="h-3.5 w-3.5" />
-                  Xây nhà
-                </button>
-              </div>
-            </div>
-          )}
+
+                <div className="grid grid-cols-2 gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveModal({ type: "buy", tile: defaultBuyTile });
+                      setNavOpen(false);
+                    }}
+                    className="inline-flex min-h-9 cursor-pointer items-center justify-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50 px-2 text-xs font-extrabold text-emerald-900 hover:bg-emerald-100"
+                  >
+                    <CoinsIcon className="h-3.5 w-3.5" />
+                    Mua đất
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveModal({ type: "build", tile: defaultBuildTile });
+                      setNavOpen(false);
+                    }}
+                    className="inline-flex min-h-9 cursor-pointer items-center justify-center gap-1 rounded-xl border border-amber-200 bg-amber-50 px-2 text-xs font-extrabold text-amber-950 hover:bg-amber-100"
+                  >
+                    <HomeIcon className="h-3.5 w-3.5" />
+                    Xây nhà
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
         </div>
 
         <p className="border-t border-border/60 pt-2.5 text-[11px] font-semibold text-ink-muted">
@@ -1465,129 +1534,93 @@ export function MonopolyApp() {
 
       {/* Main Workspace */}
       <main className="flex-1">
-        {screen === "lobby" ? (
-          <div className="relative">
-            <div className="mx-auto flex max-w-5xl items-center px-4 pt-4 sm:px-6">
+        <div className="game-workspace mx-auto w-full max-w-[1440px] px-2 py-2 sm:px-4">
+          {isSpectator && (
+            <SpectatorBanner
+              roomCode={gameState.roomCode}
+              onExitSpectator={
+                isOnline ? undefined : () => setDemoSpectator(false)
+              }
+            />
+          )}
+
+          {/* Card-Table Layout: Left Menu Tab + Player Seats Surrounding the 11x11 Board */}
+          <div
+            aria-label="Bàn chơi Cờ Tỷ Phú"
+            className="card-table-layout"
+          >
+            {/* Compact Left Menu Tab (slides out full nav drawer without taking board height) */}
+            <div className="menu-area flex items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={() => setNavOpen(true)}
                 aria-expanded={navOpen}
                 aria-label="Mở menu điều hướng"
-                className="inline-flex min-h-10 cursor-pointer items-center gap-2 rounded-xl border-2 border-border bg-white px-3 text-xs font-extrabold text-ink shadow-[0_3px_0_#d5cec0] hover:bg-surface-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                className="inline-flex min-h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border-2 border-border bg-white px-2.5 py-1 text-xs font-extrabold text-ink shadow-[0_3px_0_#d5cec0] transition-colors hover:border-brand hover:bg-emerald-50/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
               >
-                <MenuIcon className="h-4 w-4 text-brand" />
-                Menu
+                <MenuIcon className="h-4 w-4 shrink-0 text-brand" />
+                <span className="truncate">Menu</span>
               </button>
             </div>
-            <LobbyView
-              players={gameState.players}
-              roomCode={gameState.roomCode}
-              onEnterGame={(payload: LobbyJoinPayload = {}) => {
-                setIsSpectator(Boolean(payload.spectator));
-                if (!payload.spectator && payload.playerName) {
-                  setGameState((prev) => ({
-                    ...prev,
-                    roomCode: payload.roomCode || prev.roomCode,
-                    players: prev.players.map((p, i) =>
-                      i === 0
-                        ? {
-                            ...p,
-                            name: payload.playerName ?? p.name,
-                            color: payload.color ?? p.color,
-                            colorName: payload.colorName ?? p.colorName,
-                            avatar: payload.avatar ?? p.avatar,
-                          }
-                        : p,
-                    ),
-                  }));
-                }
-                setScreen("game");
-              }}
-            />
-          </div>
-        ) : (
-          <div className="game-workspace mx-auto w-full max-w-[1440px] px-2 py-2 sm:px-4">
-            {isSpectator && (
-              <SpectatorBanner
-                roomCode={gameState.roomCode}
-                onExitSpectator={() => setIsSpectator(false)}
-              />
-            )}
 
-            {/* Card-Table Layout: Left Menu Tab + 5 Compact Player Seats Surrounding the 11x11 Board */}
-            <div
-              aria-label="Bàn chơi Cờ Tỷ Phú gồm 5 người chơi xung quanh bàn cờ"
-              className="card-table-layout"
-            >
-              {/* Compact Left Menu Tab (slides out full nav drawer without taking board height) */}
-              <div className="menu-area flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => setNavOpen(true)}
-                  aria-expanded={navOpen}
-                  aria-label="Mở menu điều hướng"
-                  className="inline-flex min-h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border-2 border-border bg-white px-2.5 py-1 text-xs font-extrabold text-ink shadow-[0_3px_0_#d5cec0] transition-colors hover:border-brand hover:bg-emerald-50/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
-                >
-                  <MenuIcon className="h-4 w-4 shrink-0 text-brand" />
-                  <span className="truncate">Menu</span>
-                </button>
-              </div>
-
-              {gameState.players.map((player, idx) => (
-                <div key={player.id} className={`seat-area-${idx + 1} min-w-0`}>
-                  <PlayerSeatCard
-                    player={player}
-                    isCurrentTurn={
-                      idx === gameState.currentTurnIndex && !player.isBankrupt
-                    }
-                    turnTimeLeft={turnTimeLeft}
-                    turnEpoch={turnEpoch}
-                    resetKey={shuffleKey}
-                    showTimer={gameState.status === "PLAYING" && !isSpectator}
-                    onInspect={(playerId) =>
-                      setActiveModal({ type: "player", playerId })
-                    }
-                  />
-                </div>
-              ))}
-
-              {/* Center Wide Rectangular Board (PC & Landscape) / Square Board (Portrait) */}
-              <div className="board-area board-fit min-w-0">
-                <GameBoard
-                  board={gameState.board}
-                  players={gameState.players}
-                  currentTurnIndex={gameState.currentTurnIndex}
-                  nextPlayerName={nextPlayer.name}
-                  status={gameState.status}
-                  winner={winner}
-                  isHost={isHost}
-                  dice={gameState.dice}
-                  isRolling={isRolling}
-                  isMoving={isMoving}
-                  isSpectator={isSpectator}
-                  awaitingAction={awaitingAction}
-                  bonusTurnPending={bonusTurnPending}
+            {gameState.players.map((player, idx) => (
+              <div key={player.id} className={`seat-area-${idx + 1} min-w-0`}>
+                <PlayerSeatCard
+                  player={player}
+                  isCurrentTurn={
+                    idx === gameState.currentTurnIndex && !player.isBankrupt
+                  }
                   turnTimeLeft={turnTimeLeft}
-                  isShufflingDecks={isShufflingDecks}
-                  shuffleKey={shuffleKey}
-                  flippedDeck={flippedDeck}
-                  revealedCard={revealedCard}
-                  logCount={gameState.logs.length}
-                  turnNotice={turnNotice}
-                  trailTileIds={trailTileIds}
-                  landedTileId={landedTileId}
-                  stepKey={stepKey}
-                  arrivalAction={arrivalAction}
-                  onRollDice={() => handleRollDice()}
-                  onEndTurn={() => finishOrRotateTurn()}
-                  onResetGame={handleResetGame}
-                  onOpenLogs={() => setActiveModal({ type: "logs" })}
-                  onTileClick={handleTileClick}
+                  turnEpoch={turnEpoch}
+                  resetKey={shuffleKey}
+                  showTimer={
+                    gameState.status === "PLAYING" &&
+                    (isOnline || !isSpectator)
+                  }
+                  onInspect={(playerId) =>
+                    setActiveModal({ type: "player", playerId })
+                  }
                 />
               </div>
+            ))}
+
+            {/* Center Wide Rectangular Board (PC & Landscape) / Square Board (Portrait) */}
+            <div className="board-area board-fit min-w-0">
+              <GameBoard
+                board={gameState.board}
+                players={gameState.players}
+                currentTurnIndex={gameState.currentTurnIndex}
+                nextPlayerName={nextPlayer.name}
+                status={gameState.status}
+                winner={winner}
+                isHost={isHost}
+                dice={gameState.dice}
+                isRolling={isRolling}
+                isMoving={isMoving}
+                isSpectator={isSpectator}
+                canControlTurn={canControlTurn}
+                awaitingAction={awaitingAction}
+                bonusTurnPending={bonusTurnPending}
+                turnTimeLeft={turnTimeLeft}
+                isShufflingDecks={isShufflingDecks}
+                shuffleKey={shuffleKey}
+                flippedDeck={flippedDeck}
+                revealedCard={revealedCard}
+                logCount={gameState.logs.length}
+                turnNotice={turnNotice}
+                trailTileIds={trailTileIds}
+                landedTileId={landedTileId}
+                stepKey={stepKey}
+                arrivalAction={arrivalAction}
+                onRollDice={() => handleRollDice()}
+                onEndTurn={() => finishOrRotateTurn()}
+                onResetGame={handleResetGame}
+                onOpenLogs={() => setActiveModal({ type: "logs" })}
+                onTileClick={handleTileClick}
+              />
             </div>
           </div>
-        )}
+        </div>
       </main>
 
       {/* Modals: Buy, Build, Takeover, Debt-Sell, Chance, Community Chest & Match Logs */}
