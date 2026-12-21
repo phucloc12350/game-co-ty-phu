@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import {
   joinOrUpdateWaitingRoom,
+  leaveActiveGame,
   leaveWaitingRoom,
   MAX_PLAYERS,
   MIN_PLAYERS_TO_START,
@@ -181,6 +182,15 @@ export function RoomClient({ rawCode }: { rawCode: string }) {
     router.push("/");
   }
 
+  async function handleLeaveActiveGame() {
+    if (!room || !playerId) return;
+    await mutateRoomWithRetry(code, (state) => ({
+      ok: true,
+      state: leaveActiveGame(state, playerId),
+    }));
+    router.push("/");
+  }
+
   async function handleStartGame() {
     if (!room || !playerId) return;
     setActionError("");
@@ -264,6 +274,7 @@ export function RoomClient({ rawCode }: { rawCode: string }) {
         localPlayerId={playerId}
         onSyncState={handleSyncGameState}
         onLeaveToHome={() => router.push("/")}
+        onLeaveActiveGame={handleLeaveActiveGame}
       />
     );
   }

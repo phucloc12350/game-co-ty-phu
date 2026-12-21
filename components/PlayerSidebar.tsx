@@ -223,8 +223,14 @@ export function PlayerSeatCard({
             {player.name}
           </p>
           {player.isBankrupt && (
-            <span className="shrink-0 rounded bg-rose-100 px-1 py-px text-[8.5px] font-extrabold text-rose-800">
-              Thua
+            <span
+              className={`shrink-0 rounded px-1 py-px text-[8.5px] font-extrabold ${
+                player.hasLeft
+                  ? "bg-slate-200 text-slate-700"
+                  : "bg-rose-100 text-rose-800"
+              }`}
+            >
+              {player.hasLeft ? "Đã rời" : "Thua"}
             </span>
           )}
         </div>

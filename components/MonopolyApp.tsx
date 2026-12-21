@@ -12,12 +12,14 @@ import {
   formatMoney,
   getActiveWinner,
   getNextTurnIndex,
+  getRemainingTurnSeconds,
   hasExtraTurn,
   hasFullColorSet,
   INITIAL_GAME_STATE,
   isDoubleDice,
   JAIL_TILE_ID,
   MAX_JAIL_TURNS,
+  nextTurnDeadline,
   resolveFailedJailRoll,
   resolveMove,
   rollDicePair,
@@ -27,12 +29,9 @@ import {
   type CardModalData,
   type GameState,
   type Player,
-} from "@/lib/mockGame";
-import {
-  GameBoard,
-  type ArrivalAction,
   type TurnNotice,
-} from "./GameBoard";
+} from "@/lib/mockGame";
+import { GameBoard, type ArrivalAction } from "./GameBoard";
 import { GameModals, type ActiveModal } from "./GameModals";
 import {
   ArrowRightIcon,
@@ -53,6 +52,7 @@ export interface MonopolyAppProps {
   localPlayerId?: string;
   onSyncState?: (nextState: GameState) => Promise<void> | void;
   onLeaveToHome?: () => void;
+  onLeaveActiveGame?: () => Promise<void> | void;
 }
 
 function getTileAction(
@@ -105,6 +105,7 @@ export function MonopolyApp({
   localPlayerId: propLocalPlayerId,
   onSyncState,
   onLeaveToHome,
+  onLeaveActiveGame,
 }: MonopolyAppProps = {}) {
   const isOnline = mode === "online";
   const [navOpen, setNavOpen] = useState(false);
@@ -117,8 +118,9 @@ export function MonopolyApp({
   const [awaitingAction, setAwaitingAction] = useState(false);
   const [bonusTurnPending, setBonusTurnPending] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  const [leavingGame, setLeavingGame] = useState(false);
   const [turnTimeLeft, setTurnTimeLeft] = useState(TURN_DURATION_SECONDS);
-  const [turnEpoch, setTurnEpoch] = useState(0);
   const [chanceDeck, setChanceDeck] = useState<CardModalData[]>(CHANCE_DECK);
   const [chestDeck, setChestDeck] = useState<CardModalData[]>(CHEST_DECK);
   const [chanceIndex, setChanceIndex] = useState(0);
@@ -132,7 +134,6 @@ export function MonopolyApp({
     (externalState ?? INITIAL_GAME_STATE).players[0]?.position ?? 0,
   );
   const [lastRentPaid, setLastRentPaid] = useState<number | undefined>(undefined);
-  const [turnNotice, setTurnNotice] = useState<TurnNotice | null>(null);
   const [stepKey, setStepKey] = useState(0);
   const [arrivalAction, setArrivalAction] = useState<ArrivalAction | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
@@ -175,6 +176,9 @@ export function MonopolyApp({
     const prevState = gameStateRef.current;
     const turnChanged =
       prevState.currentTurnIndex !== externalState.currentTurnIndex;
+    const movedPlayer = externalState.players.find(
+      (p, i) => prevState.players[i] && prevState.players[i].position !== p.position,
+    );
     const resetDetected =
       externalState.logs[0]?.id !== prevState.logs[0]?.id &&
       externalState.logs[0]?.id?.startsWith("reset-");
@@ -182,14 +186,17 @@ export function MonopolyApp({
     const id = window.setTimeout(() => {
       gameStateRef.current = externalState;
       setGameState(externalState);
-      if (turnChanged || resetDetected) {
-        setTurnTimeLeft(TURN_DURATION_SECONDS);
-        setTurnEpoch((e) => e + 1);
+      setTurnTimeLeft(getRemainingTurnSeconds(externalState.turnDeadlineAt));
+      if (movedPlayer) {
+        setLandedTileId(movedPlayer.position);
+        setStepKey((k) => k + 1);
       }
-      if (resetDetected) {
+      if (turnChanged || resetDetected) {
         setAwaitingAction(false);
         setBonusTurnPending(false);
         setArrivalAction(null);
+      }
+      if (resetDetected) {
         setActiveModal(null);
         setLandedTileId(0);
         triggerShuffleDecks();
@@ -232,8 +239,17 @@ export function MonopolyApp({
   useEffect(() => {
     const id = window.setTimeout(() => {
       triggerShuffleDecks();
-      setTurnTimeLeft(TURN_DURATION_SECONDS);
-      setTurnEpoch((e) => e + 1);
+      if (!gameStateRef.current.turnDeadlineAt) {
+        const deadline = nextTurnDeadline();
+        const seeded = { ...gameStateRef.current, turnDeadlineAt: deadline };
+        gameStateRef.current = seeded;
+        setGameState(seeded);
+        setTurnTimeLeft(TURN_DURATION_SECONDS);
+      } else {
+        setTurnTimeLeft(
+          getRemainingTurnSeconds(gameStateRef.current.turnDeadlineAt),
+        );
+      }
     }, 0);
     return () => window.clearTimeout(id);
   }, [triggerShuffleDecks]);
@@ -241,14 +257,17 @@ export function MonopolyApp({
   const localPlayerId = isOnline
     ? (propLocalPlayerId ?? "")
     : gameState.hostId;
-  const isMember =
-    !isOnline || gameState.players.some((p) => p.id === localPlayerId);
+  const localPlayer = gameState.players.find((p) => p.id === localPlayerId);
+  const isMember = !isOnline || Boolean(localPlayer && !localPlayer.hasLeft);
   const isSpectator = isOnline ? !isMember : demoSpectator;
-  const isHost = localPlayerId !== "" && localPlayerId === gameState.hostId;
+  const isHost =
+    isMember && localPlayerId !== "" && localPlayerId === gameState.hostId;
   const activePlayer =
     gameState.players[gameState.currentTurnIndex] ?? gameState.players[0];
   const canControlTurn =
     !isSpectator && (!isOnline || activePlayer.id === localPlayerId);
+  const turnEpoch = gameState.turnDeadlineAt ?? 0;
+  const turnNotice = gameState.turnNotice ?? null;
   const nextTurnIndex = getNextTurnIndex(
     gameState.players,
     gameState.currentTurnIndex,
@@ -266,31 +285,44 @@ export function MonopolyApp({
     timersRef.current.push(id);
   }
 
-  function resetTurnTimer() {
-    setTurnTimeLeft(TURN_DURATION_SECONDS);
-    setTurnEpoch((e) => e + 1);
-  }
-
-  function finishOrRotateTurn(forceRotate = false) {
-    const keepTurn = !forceRotate && bonusTurnPending;
+  function clearPendingTurnUi() {
     setAwaitingAction(false);
     setArrivalAction(null);
     setLastRentPaid(undefined);
     setTrailTileIds([]);
     setBonusTurnPending(false);
-    resetTurnTimer();
+  }
 
+  function buildTurnAdvanceFields(
+    prev: GameState,
+    keepTurn: boolean,
+    fallbackNotice?: TurnNotice | null,
+  ): Pick<GameState, "currentTurnIndex" | "turnDeadlineAt" | "turnNotice"> {
+    const current = prev.players[prev.currentTurnIndex];
     if (keepTurn) {
-      setTurnNotice({
-        text: `${activePlayer.name} được thêm 1 lượt — tung tiếp!`,
-        tone: "amber",
-      });
-      return;
+      return {
+        currentTurnIndex: prev.currentTurnIndex,
+        turnDeadlineAt: nextTurnDeadline(),
+        turnNotice: {
+          text: `${current.name} được thêm 1 lượt — tung tiếp!`,
+          tone: "amber",
+        },
+      };
     }
+    return {
+      currentTurnIndex: getNextTurnIndex(prev.players, prev.currentTurnIndex),
+      turnDeadlineAt: nextTurnDeadline(),
+      turnNotice: fallbackNotice !== undefined ? fallbackNotice : prev.turnNotice,
+    };
+  }
 
+  function finishOrRotateTurn(forceRotate = false) {
+    const keepTurn = !forceRotate && bonusTurnPending;
+    clearPendingTurnUi();
+    setTurnTimeLeft(TURN_DURATION_SECONDS);
     commitGameState((prev) => ({
       ...prev,
-      currentTurnIndex: getNextTurnIndex(prev.players, prev.currentTurnIndex),
+      ...buildTurnAdvanceFields(prev, keepTurn, keepTurn ? undefined : null),
     }));
   }
 
@@ -299,21 +331,27 @@ export function MonopolyApp({
     clearMoveTimers();
     setIsRolling(false);
     setIsMoving(false);
-    setAwaitingAction(false);
-    setBonusTurnPending(false);
-    setArrivalAction(null);
-    setLastRentPaid(undefined);
-    setTrailTileIds([]);
+    clearPendingTurnUi();
     setLandedTileId(0);
     setActiveModal(null);
     setConfirmReset(false);
-    setTurnNotice({
-      text: "Chủ phòng đã bắt đầu lại ván chơi mới & xào lại bài!",
-      tone: "emerald",
-    });
+    setTurnTimeLeft(TURN_DURATION_SECONDS);
     commitGameState((prev) => createFreshGameState(prev));
     triggerShuffleDecks();
-    resetTurnTimer();
+  }
+
+  async function handleLeaveButtonClick() {
+    if (!isOnline || !isMember || !onLeaveActiveGame || leavingGame) return;
+    if (!confirmLeave) {
+      setConfirmLeave(true);
+      schedule(() => setConfirmLeave(false), 3200);
+      return;
+    }
+    setLeavingGame(true);
+    setConfirmLeave(false);
+    clearMoveTimers();
+    setNavOpen(false);
+    await onLeaveActiveGame();
   }
 
   function handleDrawDeck(kind: "CHANCE" | "CHEST") {
@@ -395,7 +433,6 @@ export function MonopolyApp({
     setArrivalAction(null);
     setLandedTileId(null);
     setLastRentPaid(undefined);
-    setTurnNotice(null);
     setTrailTileIds([]);
 
     // Special case: player currently in Jail must roll doubles; released after 3rd failed turn for turn 4
@@ -403,6 +440,15 @@ export function MonopolyApp({
       const jailResult = resolveFailedJailRoll(mover.jailTurns ?? 0);
       schedule(() => {
         const time = nowTimeLabel();
+        const jailNotice: TurnNotice = jailResult.releasedForNextTurn
+          ? {
+              text: `${mover.name} hết lượt ${MAX_JAIL_TURNS} trong tù — đã được thả cho lượt sau!`,
+              tone: "emerald",
+            }
+          : {
+              text: `${mover.name} ${autoTimeout ? "hết 20s, " : ""}tung ${d1}-${d2} (${jailResult.jailTurns}/${MAX_JAIL_TURNS}) — ở lại tù!`,
+              tone: "rose",
+            };
         commitGameState((prev) => {
           const current = prev.players[turnIdx];
           return {
@@ -418,6 +464,8 @@ export function MonopolyApp({
                 : p,
             ),
             currentTurnIndex: getNextTurnIndex(prev.players, turnIdx),
+            turnDeadlineAt: nextTurnDeadline(),
+            turnNotice: jailNotice,
             logs: [
               {
                 id: `jail-stay-${Date.now()}`,
@@ -435,18 +483,7 @@ export function MonopolyApp({
         });
         setIsRolling(false);
         setLandedTileId(JAIL_TILE_ID);
-        resetTurnTimer();
-        setTurnNotice(
-          jailResult.releasedForNextTurn
-            ? {
-                text: `${mover.name} hết lượt ${MAX_JAIL_TURNS} trong tù — đã được thả cho lượt sau!`,
-                tone: "emerald",
-              }
-            : {
-                text: `${mover.name} ${autoTimeout ? "hết 20s, " : ""}tung ${d1}-${d2} (${jailResult.jailTurns}/${MAX_JAIL_TURNS}) — ở lại tù!`,
-                tone: "rose",
-              },
-        );
+        setTurnTimeLeft(TURN_DURATION_SECONDS);
       }, 320);
       return;
     }
@@ -494,6 +531,11 @@ export function MonopolyApp({
             dice: nextDice,
             players: updatedPlayers,
             currentTurnIndex: getNextTurnIndex(updatedPlayers, turnIdx),
+            turnDeadlineAt: nextTurnDeadline(),
+            turnNotice: {
+              text: `${mover.name} bị đưa vào Nhà Tù!`,
+              tone: "rose",
+            },
             logs: [
               {
                 id: `jail-in-${Date.now()}`,
@@ -509,11 +551,7 @@ export function MonopolyApp({
         });
         setIsMoving(false);
         setLandedTileId(JAIL_TILE_ID);
-        resetTurnTimer();
-        setTurnNotice({
-          text: `${mover.name} bị đưa vào Nhà Tù!`,
-          tone: "rose",
-        });
+        setTurnTimeLeft(TURN_DURATION_SECONDS);
         schedule(() => setTrailTileIds([]), 700);
         return;
       }
@@ -572,6 +610,11 @@ export function MonopolyApp({
               currentTurnIndex: soleWinner
                 ? updatedPlayers.findIndex((p) => p.id === soleWinner.id)
                 : getNextTurnIndex(updatedPlayers, turnIdx),
+              turnDeadlineAt: soleWinner ? undefined : nextTurnDeadline(),
+              turnNotice: {
+                text: `${mover.name} hết tiền và không còn nhà để bán — Phá sản!`,
+                tone: "rose",
+              },
               logs: [
                 {
                   id: `bankrupt-${Date.now()}`,
@@ -587,11 +630,7 @@ export function MonopolyApp({
           });
           setIsMoving(false);
           setLandedTileId(finalPos);
-          resetTurnTimer();
-          setTurnNotice({
-            text: `${mover.name} hết tiền và không còn nhà để bán — Phá sản!`,
-            tone: "rose",
-          });
+          setTurnTimeLeft(TURN_DURATION_SECONDS);
           schedule(() => setTrailTileIds([]), 700);
           return;
         }
@@ -602,6 +641,11 @@ export function MonopolyApp({
           return {
             ...prev,
             dice: nextDice,
+            turnDeadlineAt: nextTurnDeadline(),
+            turnNotice: {
+              text: `${mover.name} thiếu tiền ${dueKindLabel} (${formatMoney(mandatoryDue)}) — bán tài sản hoặc phá sản!`,
+              tone: "rose",
+            },
             players: prev.players.map((p, i) =>
               i === turnIdx
                 ? {
@@ -629,11 +673,7 @@ export function MonopolyApp({
         setIsMoving(false);
         setLandedTileId(finalPos);
         setBonusTurnPending(earnedExtraTurn);
-        resetTurnTimer();
-        setTurnNotice({
-          text: `${mover.name} thiếu tiền ${dueKindLabel} (${formatMoney(mandatoryDue)}) — bán tài sản hoặc phá sản!`,
-          tone: "rose",
-        });
+        setTurnTimeLeft(TURN_DURATION_SECONDS);
         setActiveModal({
           type: "debt",
           creditor: debtCreditor,
@@ -745,6 +785,10 @@ export function MonopolyApp({
 
         const shouldStayOnPlayer =
           Boolean(nextAction) || isCardLanding || earnedExtraTurn;
+        const waitingForDecision = Boolean(nextAction) || isCardLanding;
+        const nextDeadline = waitingForDecision
+          ? Math.max(prev.turnDeadlineAt ?? 0, Date.now() + 5000)
+          : nextTurnDeadline();
 
         return {
           ...prev,
@@ -753,6 +797,8 @@ export function MonopolyApp({
           currentTurnIndex: shouldStayOnPlayer
             ? turnIdx
             : getNextTurnIndex(updatedPlayers, turnIdx),
+          turnDeadlineAt: nextDeadline,
+          turnNotice: notice,
           logs: [
             {
               id: `roll-${Date.now()}`,
@@ -769,7 +815,6 @@ export function MonopolyApp({
 
       setIsMoving(false);
       setLandedTileId(finalPos);
-      setTurnNotice(notice);
       if (isCardLanding) {
         setAwaitingAction(true);
         setBonusTurnPending(earnedExtraTurn);
@@ -783,7 +828,7 @@ export function MonopolyApp({
         if (paidRent > 0) setLastRentPaid(paidRent);
       } else {
         setBonusTurnPending(false);
-        resetTurnTimer();
+        setTurnTimeLeft(TURN_DURATION_SECONDS);
       }
       schedule(() => setTrailTileIds([]), 700);
     }
@@ -873,6 +918,15 @@ export function MonopolyApp({
     );
     const completedSet = hasFullColorSet(previewBoard, previewBoard[tile.id]);
 
+    const shouldAdvance = awaitingAction;
+    const keepTurn = bonusTurnPending;
+    const buyNotice: TurnNotice | null = completedSet
+      ? {
+          text: `${activePlayer.name} đủ bộ cùng màu — tiền thuê ×1.5!`,
+          tone: "amber",
+        }
+      : null;
+
     commitGameState((prev) => {
       const current = prev.players[prev.currentTurnIndex];
       if (current.position !== tile.id || current.money < price) return prev;
@@ -886,6 +940,11 @@ export function MonopolyApp({
           i === prev.currentTurnIndex ? { ...p, money: p.money - price } : p,
         ),
         board: updatedBoard,
+        ...(shouldAdvance
+          ? buildTurnAdvanceFields(prev, keepTurn, buyNotice)
+          : buyNotice
+            ? { turnNotice: buyNotice }
+            : {}),
         logs: [
           {
             id: `buy-${Date.now()}`,
@@ -902,14 +961,11 @@ export function MonopolyApp({
       };
     });
 
-    if (completedSet) {
-      setTurnNotice({
-        text: `${activePlayer.name} đủ bộ cùng màu — tiền thuê ×1.5!`,
-        tone: "amber",
-      });
-    }
     setActiveModal(null);
-    if (awaitingAction) finishOrRotateTurn();
+    if (shouldAdvance) {
+      clearPendingTurnUi();
+      setTurnTimeLeft(TURN_DURATION_SECONDS);
+    }
   }
 
   function handleConfirmTakeover(
@@ -931,6 +987,18 @@ export function MonopolyApp({
     );
     const completedSet = hasFullColorSet(previewBoard, previewBoard[tile.id]);
 
+    const shouldAdvance = awaitingAction;
+    const keepTurn = bonusTurnPending;
+    const takeoverNotice: TurnNotice = completedSet
+      ? {
+          text: `${activePlayer.name} mua lại & đủ bộ cùng màu (×1.5 thuê)!`,
+          tone: "amber",
+        }
+      : {
+          text: `${activePlayer.name} đã mua lại ${tile.shortName} (${formatMoney(price)})`,
+          tone: "emerald",
+        };
+
     commitGameState((prev) => {
       const current = prev.players[prev.currentTurnIndex];
       if (current.position !== tile.id || current.money < price) return prev;
@@ -946,6 +1014,9 @@ export function MonopolyApp({
           return p;
         }),
         board: updatedBoard,
+        ...(shouldAdvance
+          ? buildTurnAdvanceFields(prev, keepTurn, takeoverNotice)
+          : { turnNotice: takeoverNotice }),
         logs: [
           {
             id: `takeover-${Date.now()}`,
@@ -962,19 +1033,11 @@ export function MonopolyApp({
       };
     });
 
-    setTurnNotice(
-      completedSet
-        ? {
-            text: `${activePlayer.name} mua lại & đủ bộ cùng màu (×1.5 thuê)!`,
-            tone: "amber",
-          }
-        : {
-            text: `${activePlayer.name} đã mua lại ${tile.shortName} (${formatMoney(price)})`,
-            tone: "emerald",
-          },
-    );
     setActiveModal(null);
-    if (awaitingAction) finishOrRotateTurn();
+    if (shouldAdvance) {
+      clearPendingTurnUi();
+      setTurnTimeLeft(TURN_DURATION_SECONDS);
+    }
   }
 
   function handleConfirmBuild(tile: BoardTile) {
@@ -989,6 +1052,9 @@ export function MonopolyApp({
       return;
     }
 
+    const shouldAdvance = awaitingAction;
+    const keepTurn = bonusTurnPending;
+
     commitGameState((prev) => {
       const current = prev.players[prev.currentTurnIndex];
       if (current.position !== tile.id || current.money < cost) return prev;
@@ -1000,6 +1066,7 @@ export function MonopolyApp({
         board: prev.board.map((t) =>
           t.id === tile.id ? { ...t, houses: nextLevel } : t,
         ),
+        ...(shouldAdvance ? buildTurnAdvanceFields(prev, keepTurn, null) : {}),
         logs: [
           {
             id: `build-${Date.now()}`,
@@ -1017,7 +1084,10 @@ export function MonopolyApp({
       };
     });
     setActiveModal(null);
-    if (awaitingAction) finishOrRotateTurn();
+    if (shouldAdvance) {
+      clearPendingTurnUi();
+      setTurnTimeLeft(TURN_DURATION_SECONDS);
+    }
   }
 
   function handleSellToSystem(asset: BoardTile) {
@@ -1100,6 +1170,11 @@ export function MonopolyApp({
   ) {
     if (!canControlTurn || activePlayer.money < amount) return;
     const creditorLabel = creditor ? creditor.name : "Ngân hàng";
+    const keepTurn = bonusTurnPending;
+    const paidNotice: TurnNotice = {
+      text: `${activePlayer.name} đã thanh toán ${formatMoney(amount)} cho ${creditorLabel}!`,
+      tone: "emerald",
+    };
     commitGameState((prev) => {
       const current = prev.players[prev.currentTurnIndex];
       if (current.money < amount) return prev;
@@ -1112,6 +1187,7 @@ export function MonopolyApp({
           }
           return p;
         }),
+        ...buildTurnAdvanceFields(prev, keepTurn, paidNotice),
         logs: [
           {
             id: `pay-debt-${Date.now()}`,
@@ -1126,11 +1202,8 @@ export function MonopolyApp({
       };
     });
     setActiveModal(null);
-    setTurnNotice({
-      text: `${activePlayer.name} đã thanh toán ${formatMoney(amount)} cho ${creditorLabel}!`,
-      tone: "emerald",
-    });
-    finishOrRotateTurn();
+    clearPendingTurnUi();
+    setTurnTimeLeft(TURN_DURATION_SECONDS);
   }
 
   function handleDeclareBankrupt(creditor: Player | null, tile: BoardTile) {
@@ -1165,6 +1238,11 @@ export function MonopolyApp({
         currentTurnIndex: soleWinner
           ? updatedPlayers.findIndex((p) => p.id === soleWinner.id)
           : getNextTurnIndex(updatedPlayers, prev.currentTurnIndex),
+        turnDeadlineAt: soleWinner ? undefined : nextTurnDeadline(),
+        turnNotice: {
+          text: `${current.name} đã tuyên bố Phá sản (thua cuộc)!`,
+          tone: "rose",
+        },
         logs: [
           {
             id: `forfeit-${Date.now()}`,
@@ -1179,14 +1257,8 @@ export function MonopolyApp({
       };
     });
     setActiveModal(null);
-    setAwaitingAction(false);
-    setArrivalAction(null);
-    setBonusTurnPending(false);
-    resetTurnTimer();
-    setTurnNotice({
-      text: `${activePlayer.name} đã tuyên bố Phá sản (thua cuộc)!`,
-      tone: "rose",
-    });
+    clearPendingTurnUi();
+    setTurnTimeLeft(TURN_DURATION_SECONDS);
   }
 
   function applyCardEffect(card: CardModalData) {
@@ -1205,11 +1277,15 @@ export function MonopolyApp({
           return;
         }
         setAwaitingAction(false);
-        resetTurnTimer();
-        setTurnNotice({
-          text: `${activePlayer.name} thiếu tiền đóng thẻ ${cardLabel} (${formatMoney(cost)})!`,
-          tone: "rose",
-        });
+        setTurnTimeLeft(TURN_DURATION_SECONDS);
+        commitGameState((prev) => ({
+          ...prev,
+          turnDeadlineAt: nextTurnDeadline(),
+          turnNotice: {
+            text: `${activePlayer.name} thiếu tiền đóng thẻ ${cardLabel} (${formatMoney(cost)})!`,
+            tone: "rose",
+          },
+        }));
         setActiveModal({
           type: "debt",
           creditor: null,
@@ -1220,34 +1296,44 @@ export function MonopolyApp({
       }
     }
 
-    if (delta !== 0) {
-      commitGameState((prev) => {
-        const current = prev.players[prev.currentTurnIndex];
-        return {
-          ...prev,
-          players: prev.players.map((p, i) =>
-            i === prev.currentTurnIndex ? { ...p, money: p.money + delta } : p,
-          ),
-          logs: [
-            {
-              id: `card-fx-${Date.now()}`,
-              time: nowTimeLabel(),
-              actorName: current.name,
-              actorColor: current.color,
-              message: `thẻ ${cardLabel}: ${card.title} (${delta > 0 ? "+" : "-"}${formatMoney(Math.abs(delta))}).`,
-              tone: delta > 0 ? "money" : "alert",
-            },
-            ...prev.logs.slice(0, 19),
-          ],
-        };
-      });
-      setTurnNotice({
-        text: `${activePlayer.name} ${delta > 0 ? "+" : "-"}${formatMoney(Math.abs(delta))} từ thẻ ${cardLabel}!`,
-        tone: delta > 0 ? "emerald" : "rose",
-      });
-    }
+    const keepTurn = bonusTurnPending;
+    const cardNotice: TurnNotice | null =
+      delta !== 0
+        ? {
+            text: `${activePlayer.name} ${delta > 0 ? "+" : "-"}${formatMoney(Math.abs(delta))} từ thẻ ${cardLabel}!`,
+            tone: delta > 0 ? "emerald" : "rose",
+          }
+        : null;
 
-    finishOrRotateTurn();
+    commitGameState((prev) => {
+      const current = prev.players[prev.currentTurnIndex];
+      return {
+        ...prev,
+        players:
+          delta !== 0
+            ? prev.players.map((p, i) =>
+                i === prev.currentTurnIndex ? { ...p, money: p.money + delta } : p,
+              )
+            : prev.players,
+        ...buildTurnAdvanceFields(prev, keepTurn, cardNotice),
+        logs:
+          delta !== 0
+            ? [
+                {
+                  id: `card-fx-${Date.now()}`,
+                  time: nowTimeLabel(),
+                  actorName: current.name,
+                  actorColor: current.color,
+                  message: `thẻ ${cardLabel}: ${card.title} (${delta > 0 ? "+" : "-"}${formatMoney(Math.abs(delta))}).`,
+                  tone: delta > 0 ? "money" : "alert",
+                },
+                ...prev.logs.slice(0, 19),
+              ]
+            : prev.logs,
+      };
+    });
+    clearPendingTurnUi();
+    setTurnTimeLeft(TURN_DURATION_SECONDS);
   }
 
   function handleConfirmCard() {
@@ -1262,30 +1348,21 @@ export function MonopolyApp({
     }
   }
 
-  // 20-second turn countdown ticker (paused while rolling, moving, shuffling, or in finished state)
+  // Synced 20-second turn countdown derived from shared `gameState.turnDeadlineAt`
   useEffect(() => {
     if (
       gameState.status !== "PLAYING" ||
-      isRolling ||
-      isMoving ||
-      isShufflingDecks ||
-      (!isOnline && isSpectator)
+      (!isOnline && isSpectator) ||
+      !gameState.turnDeadlineAt
     ) {
       return;
     }
+    const deadline = gameState.turnDeadlineAt;
     const interval = window.setInterval(() => {
-      setTurnTimeLeft((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
+      setTurnTimeLeft(getRemainingTurnSeconds(deadline));
+    }, 250);
     return () => window.clearInterval(interval);
-  }, [
-    gameState.status,
-    isOnline,
-    isSpectator,
-    isRolling,
-    isMoving,
-    isShufflingDecks,
-    turnEpoch,
-  ]);
+  }, [gameState.status, gameState.turnDeadlineAt, isOnline, isSpectator]);
 
   // Keep latest timeout handler synced outside render for React 19 purity
   const timeoutActionRef = useRef<() => void>(() => {});
@@ -1301,10 +1378,22 @@ export function MonopolyApp({
         setFlippedDeck(null);
         const time = nowTimeLabel();
         const keepingBonus = bonusTurnPending;
+        clearPendingTurnUi();
+        setTurnTimeLeft(TURN_DURATION_SECONDS);
         commitGameState((prev) => {
           const current = prev.players[prev.currentTurnIndex];
           return {
             ...prev,
+            ...buildTurnAdvanceFields(
+              prev,
+              keepingBonus,
+              keepingBonus
+                ? undefined
+                : {
+                    text: `${current.name} hết 20s — tự bỏ qua và đổi lượt!`,
+                    tone: "amber",
+                  },
+            ),
             logs: [
               {
                 id: `timeout-skip-${Date.now()}`,
@@ -1320,14 +1409,6 @@ export function MonopolyApp({
             ],
           };
         });
-        if (!keepingBonus) {
-          setTurnNotice({
-            text: `${activePlayer.name} hết 20s — tự bỏ qua và đổi lượt!`,
-            tone: "amber",
-          });
-        }
-        // Preserve pending bonus turn so the player gets a fresh 20s extra roll
-        finishOrRotateTurn(false);
         return;
       }
       setActiveModal(null);
@@ -1480,6 +1561,28 @@ export function MonopolyApp({
                 {confirmReset
                   ? "Bấm lần nữa để Reset ván"
                   : "Reset ván (Chủ phòng)"}
+              </button>
+            )}
+
+            {isOnline && isMember && onLeaveActiveGame && (
+              <button
+                type="button"
+                disabled={leavingGame}
+                onClick={() => void handleLeaveButtonClick()}
+                className={`flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-xl border-2 px-3 text-left text-sm font-extrabold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 disabled:opacity-60 ${
+                  confirmLeave
+                    ? "border-amber-600 bg-amber-600 text-white"
+                    : "border-amber-200 bg-amber-50 text-amber-950 hover:bg-amber-100"
+                }`}
+              >
+                <ArrowRightIcon className="h-4 w-4 shrink-0" />
+                <span>
+                  {leavingGame
+                    ? "Đang rời phòng..."
+                    : confirmLeave
+                      ? "Bấm lần nữa để rời & bán tài sản"
+                      : "Rời phòng (bán tài sản về hệ thống)"}
+                </span>
               </button>
             )}
 

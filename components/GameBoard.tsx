@@ -12,6 +12,7 @@ import {
   type Player,
   type RoomStatus,
   type TileSide,
+  type TurnNotice,
 } from "@/lib/mockGame";
 import {
   LandmarkIcon,
@@ -42,10 +43,7 @@ export interface ArrivalAction {
   tile: BoardTile;
 }
 
-export interface TurnNotice {
-  text: string;
-  tone: "emerald" | "amber" | "rose";
-}
+export type { TurnNotice };
 
 interface GameBoardProps {
   board: BoardTile[];

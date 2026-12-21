@@ -65,6 +65,12 @@ export interface Player {
   inJail: boolean;
   jailTurns?: number;
   isBankrupt: boolean;
+  hasLeft?: boolean;
+}
+
+export interface TurnNotice {
+  text: string;
+  tone: "emerald" | "amber" | "rose";
 }
 
 export interface GameLog {
@@ -85,6 +91,8 @@ export interface GameState {
   status: RoomStatus;
   logs: GameLog[];
   dice: [number, number];
+  turnDeadlineAt?: number;
+  turnNotice?: TurnNotice | null;
 }
 
 export interface CardModalData {
@@ -615,6 +623,19 @@ export const CHEST_DECK: CardModalData[] = [
 
 export const TURN_DURATION_SECONDS = 20;
 
+export function nextTurnDeadline(now = Date.now()): number {
+  return now + TURN_DURATION_SECONDS * 1000;
+}
+
+export function getRemainingTurnSeconds(
+  deadlineAt: number | undefined,
+  now?: number,
+): number {
+  if (!deadlineAt) return TURN_DURATION_SECONDS;
+  const diff = Math.ceil((deadlineAt - (now ?? Date.now())) / 1000);
+  return Math.max(0, Math.min(TURN_DURATION_SECONDS, diff));
+}
+
 /** Fisher-Yates shuffle returning a new shuffled copy of `items`. */
 export function shuffleDeck<T>(items: ReadonlyArray<T>): T[] {
   const copy = [...items];
@@ -946,29 +967,142 @@ export function startWaitingRoom(
   };
 }
 
+/**
+ * Removes a member from an active (PLAYING/FINISHED) room.
+ * If other active players remain, all owned tiles are sold back to the system.
+ */
+export function leaveActiveGame(
+  state: GameState,
+  playerId: string,
+  now = Date.now(),
+): GameState {
+  if (state.status === "WAITING") {
+    return leaveWaitingRoom(state, playerId);
+  }
+  const leavingIdx = state.players.findIndex((p) => p.id === playerId);
+  if (leavingIdx === -1) return state;
+  const leavingPlayer = state.players[leavingIdx];
+  if (leavingPlayer.hasLeft) return state;
+
+  const otherActive = state.players.filter(
+    (p) => p.id !== playerId && !p.isBankrupt,
+  );
+  const ownedTiles = state.board.filter((t) => t.ownerId === playerId);
+  const shouldSellToSystem = otherActive.length > 0 && ownedTiles.length > 0;
+  const totalSoldValue = shouldSellToSystem
+    ? ownedTiles.reduce((sum, t) => sum + calculateSystemSellPrice(t), 0)
+    : 0;
+
+  const updatedBoard = shouldSellToSystem
+    ? state.board.map((t) =>
+        t.ownerId === playerId
+          ? {
+              ...t,
+              ownerId: undefined,
+              houses: t.type === "PROPERTY" ? 0 : undefined,
+            }
+          : t,
+      )
+    : state.board;
+
+  const updatedPlayers = state.players.map((p, idx) =>
+    idx === leavingIdx
+      ? {
+          ...p,
+          money: 0,
+          inJail: false,
+          jailTurns: 0,
+          isBankrupt: true,
+          hasLeft: true,
+        }
+      : p,
+  );
+
+  const nextHostId =
+    state.hostId === playerId
+      ? (otherActive[0]?.id ??
+        updatedPlayers.find((p) => !p.hasLeft)?.id ??
+        state.hostId)
+      : state.hostId;
+
+  const soleWinner = getActiveWinner(updatedPlayers);
+  const wasLeaversTurn = state.currentTurnIndex === leavingIdx;
+  const nextStatus: RoomStatus =
+    soleWinner || otherActive.length === 0 ? "FINISHED" : state.status;
+  const nextTurnIndex = soleWinner
+    ? updatedPlayers.findIndex((p) => p.id === soleWinner.id)
+    : wasLeaversTurn && otherActive.length > 0
+      ? getNextTurnIndex(updatedPlayers, leavingIdx)
+      : state.currentTurnIndex;
+  const nextDeadline =
+    nextStatus === "FINISHED"
+      ? undefined
+      : wasLeaversTurn
+        ? nextTurnDeadline(now)
+        : state.turnDeadlineAt;
+
+  const sellNote = shouldSellToSystem
+    ? ` — tự động bán ${ownedTiles.length} tài sản (${formatMoney(totalSoldValue)}) về hệ thống.`
+    : ".";
+  const noticeText = shouldSellToSystem
+    ? `${leavingPlayer.name} đã rời phòng — trả ${ownedTiles.length} tài sản về hệ thống!`
+    : `${leavingPlayer.name} đã rời phòng!`;
+
+  return {
+    ...state,
+    hostId: nextHostId,
+    board: updatedBoard,
+    players: updatedPlayers,
+    status: nextStatus,
+    currentTurnIndex: nextTurnIndex,
+    turnDeadlineAt: nextDeadline,
+    turnNotice: { text: noticeText, tone: "amber" },
+    logs: [
+      {
+        id: `leave-${now}`,
+        time: "Vừa xong",
+        actorName: leavingPlayer.name,
+        actorColor: leavingPlayer.color,
+        message: `đã rời phòng chơi${sellNote}`,
+        tone: "alert",
+      },
+      ...state.logs.slice(0, 19),
+    ],
+  };
+}
+
 /** Resets all players to GO with starting cash and clears all board ownership. */
 export function createFreshGameState(
   prev: Pick<GameState, "roomCode" | "hostId" | "players">,
+  now = Date.now(),
 ): GameState {
-  const host = prev.players.find((p) => p.id === prev.hostId) ?? prev.players[0];
+  const stayingPlayers = prev.players.filter((p) => !p.hasLeft);
+  const roster = stayingPlayers.length > 0 ? stayingPlayers : prev.players;
+  const host = roster.find((p) => p.id === prev.hostId) ?? roster[0];
   return {
     roomCode: prev.roomCode,
-    hostId: prev.hostId,
+    hostId: host?.id ?? prev.hostId,
     board: createEmptyBoard(),
-    players: prev.players.map((p) => ({
+    players: roster.map((p) => ({
       ...p,
       money: STARTING_MONEY,
       position: 0,
       inJail: false,
       jailTurns: 0,
       isBankrupt: false,
+      hasLeft: false,
     })),
     currentTurnIndex: 0,
     status: "PLAYING",
     dice: [1, 1],
+    turnDeadlineAt: nextTurnDeadline(now),
+    turnNotice: {
+      text: "Bắt đầu ván mới — xào lại bài Cơ Hội & Khí Vận!",
+      tone: "emerald",
+    },
     logs: [
       {
-        id: `reset-${Date.now()}`,
+        id: `reset-${now}`,
         time: "Vừa xong",
         actorName: host?.name ?? "Chủ phòng",
         actorColor: host?.color ?? "#059669",
